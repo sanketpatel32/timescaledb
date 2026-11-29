@@ -16,6 +16,7 @@
 #include <catalog/pg_class_d.h>
 #include <catalog/pg_constraint.h>
 #include <catalog/pg_inherits.h>
+#include <catalog/pg_namespace.h>
 #include <catalog/pg_proc.h>
 #include <catalog/pg_publication.h>
 #include <catalog/pg_trigger.h>
@@ -1711,6 +1712,37 @@ process_drop_table_chunk(Hypertable *ht, Oid chunk_relid, void *arg)
 	ts_stats_chunk_evict(chunk_relid);
 }
 
+/* Check that the current user is allowed to drop the relation. */
+static void
+drop_relation_rangevar_callback(const RangeVar *rv, Oid relid, Oid oldrelid, void *arg)
+{
+	HeapTuple tuple;
+	Form_pg_class classform;
+	Oid nspid;
+	char relkind;
+
+	if (!OidIsValid(relid))
+	{
+		return;
+	}
+
+	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (!HeapTupleIsValid(tuple))
+	{
+		return;
+	}
+	classform = (Form_pg_class) GETSTRUCT(tuple);
+	nspid = classform->relnamespace;
+	relkind = classform->relkind;
+	ReleaseSysCache(tuple);
+
+	if (!object_ownercheck(RelationRelationId, relid, GetUserId()) &&
+		!object_ownercheck(NamespaceRelationId, nspid, GetUserId()))
+	{
+		aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(relkind), rv->relname);
+	}
+}
+
 /* Block drop compressed chunks directly and drop corresponding compressed chunks if
  * cascade is on. */
 static void
@@ -1744,6 +1776,18 @@ process_drop_chunk(ProcessUtilityArgs *args, DropStmt *stmt)
 					 errhint("Please drop the corresponding chunk on the rowstore hypertable "
 							 "instead.")));
 		}
+
+		if (!ts_chunk_exists_relid(relid))
+		{
+			continue;
+		}
+
+		/* Check ownership before locking the chunk */
+		relid = RangeVarGetRelidExtended(relation,
+										 AccessExclusiveLock,
+										 RVR_MISSING_OK,
+										 drop_relation_rangevar_callback,
+										 NULL);
 
 		chunk = ts_chunk_get_by_relid_locked(relid, AccessExclusiveLock, &slice_lock, false);
 
@@ -1797,6 +1841,25 @@ process_drop_hypertable(ProcessUtilityArgs *args, DropStmt *stmt)
 			Hypertable *ht;
 
 			ht = ts_hypertable_cache_get_entry(hcache, relid, CACHE_FLAG_MISSING_OK);
+
+			if (ht)
+			{
+				/* Check ownership and lock the hypertable before dropping chunks */
+				Oid locked_relid = RangeVarGetRelidExtended(relation,
+															AccessExclusiveLock,
+															RVR_MISSING_OK,
+															drop_relation_rangevar_callback,
+															NULL);
+
+				if (locked_relid != relid)
+				{
+					ht = OidIsValid(locked_relid) ?
+							 ts_hypertable_cache_get_entry(hcache,
+														   locked_relid,
+														   CACHE_FLAG_MISSING_OK) :
+							 NULL;
+				}
+			}
 
 			if (ht)
 			{
