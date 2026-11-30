@@ -1610,6 +1610,19 @@ chunk_create_from_point_after_lock(const Hypertable *ht, const Point *p)
 	return chunk_create_from_hypercube_after_lock(ht, cube, NULL, NULL);
 }
 
+/* Error out if the hypertable dimensions changed since the hyperspace was read. */
+static void
+chunk_check_hyperspace_current(const Hypertable *ht)
+{
+	if (ts_dimension_count_by_hypertable_id(ht->fd.id) != ht->space->num_dimensions)
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("dimensions of hypertable \"%s\" changed during the statement",
+						get_rel_name(ht->main_table_relid))));
+	}
+}
+
 Chunk *
 ts_chunk_find_or_create_without_cuts(const Hypertable *ht, Hypercube *hc, const char *schema_name,
 									 const char *table_name, Oid chunk_table_relid, bool *created)
@@ -1625,6 +1638,7 @@ ts_chunk_find_or_create_without_cuts(const Hypertable *ht, Hypercube *hc, const 
 	{
 		/* Serialize chunk creation around the root hypertable */
 		LockRelationOid(ht->main_table_relid, ShareUpdateExclusiveLock);
+		chunk_check_hyperspace_current(ht);
 
 		/* Check again after lock */
 		stub = chunk_collides(ht, hc);
@@ -1732,6 +1746,8 @@ ts_chunk_create_for_point(const Hypertable *ht, const Point *p, LOCKMODE chunk_l
 	LockRelationOid(ht->main_table_relid, ShareUpdateExclusiveLock);
 
 	DEBUG_WAITPOINT("chunk_create_for_point");
+
+	chunk_check_hyperspace_current(ht);
 
 	/*
 	 * Recheck if someone else created the chunk before we got the table
