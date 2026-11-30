@@ -88,6 +88,17 @@ ts_subspace_store_init(const Hyperspace *space, MemoryContext mcxt, int16 max_it
 	return sst;
 }
 
+static void
+subspace_store_dimension_mismatch(const SubspaceStore *subspace_store, int num_dimensions)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+			 errmsg("hypertable dimensions changed during the statement"),
+			 errdetail("Expected %d dimensions but got %d.",
+					   subspace_store->num_dimensions,
+					   num_dimensions)));
+}
+
 void
 ts_subspace_store_add(SubspaceStore *subspace_store, const Hypercube *hypercube, void *object,
 					  void (*object_free)(void *))
@@ -97,7 +108,10 @@ ts_subspace_store_add(SubspaceStore *subspace_store, const Hypercube *hypercube,
 	MemoryContext old = MemoryContextSwitchTo(subspace_store->mcxt);
 	int i;
 
-	Assert(hypercube->num_slices == subspace_store->num_dimensions);
+	if (hypercube->num_slices != subspace_store->num_dimensions)
+	{
+		subspace_store_dimension_mismatch(subspace_store, hypercube->num_slices);
+	}
 
 	for (i = 0; i < hypercube->num_slices; i++)
 	{
@@ -201,7 +215,10 @@ ts_subspace_store_get(const SubspaceStore *subspace_store, const Point *target)
 	DimensionVec *vec = subspace_store->origin->vector;
 	DimensionSlice *match = NULL;
 
-	Assert(target->cardinality == subspace_store->num_dimensions);
+	if (target->cardinality != subspace_store->num_dimensions)
+	{
+		subspace_store_dimension_mismatch(subspace_store, target->cardinality);
+	}
 
 	/* The internal compressed hypertable has no dimensions as
 	 * chunks are created explicitly by compress_chunk and linked
