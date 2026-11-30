@@ -45,6 +45,7 @@ typedef struct Bloom1Hasher
 } Bloom1Hasher;
 
 Bloom1Hasher *bloom1_hasher_create(const Oid *type_oids, int num_columns);
+bool bloom1_hasher_accepts_types(const Bloom1Hasher *hasher, const Oid *value_type_oids);
 
 /* Shared utilities between metadata builders */
 int batch_metadata_builder_bloom1_varlena_size(void);

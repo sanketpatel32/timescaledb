@@ -9,7 +9,9 @@
 #include <catalog/pg_collation_d.h>
 #include <common/hashfn.h>
 #include <funcapi.h>
+#include <parser/parse_coerce.h>
 #include <utils/builtins.h>
+#include <utils/lsyscache.h>
 #include <utils/typcache.h>
 
 #include <math.h>
@@ -57,6 +59,7 @@ typedef struct Bloom1HasherInternal
 	Bloom1Hasher functions;
 	PGFunction hash_functions[MAX_BLOOM_FILTER_COLUMNS];
 	FmgrInfo *hash_function_finfos[MAX_BLOOM_FILTER_COLUMNS];
+	Oid type_oids[MAX_BLOOM_FILTER_COLUMNS];
 } Bloom1HasherInternal;
 
 typedef struct Bloom1MetadataBuilder
@@ -879,6 +882,7 @@ bloom1_hasher_init(const Oid *type_oids, int num_columns)
 	Assert(num_columns != 0);
 	for (int i = 0; i < num_columns; i++)
 	{
+		hasher.type_oids[i] = type_oids[i];
 		hasher.hash_functions[i] =
 			bloom1_get_hash_function(type_oids[i], &hasher.hash_function_finfos[i]);
 		if (hasher.hash_functions[i] == NULL)
@@ -899,6 +903,25 @@ bloom1_hasher_create(const Oid *type_oids, int num_columns)
 	Bloom1HasherInternal *hasher = palloc(sizeof(*hasher));
 	*hasher = bloom1_hasher_init(type_oids, num_columns);
 	return &hasher->functions;
+}
+
+/* Check that each value type is binary coercible to the hasher column type. */
+bool
+bloom1_hasher_accepts_types(const Bloom1Hasher *hasher_, const Oid *value_type_oids)
+{
+	const Bloom1HasherInternal *hasher = (const Bloom1HasherInternal *) hasher_;
+
+	for (int i = 0; i < hasher->functions.num_columns; i++)
+	{
+		Oid column_type = getBaseType(hasher->type_oids[i]);
+		if (value_type_oids[i] != column_type &&
+			!IsBinaryCoercible(value_type_oids[i], column_type))
+		{
+			return false;
+		}
+	}
+
+	return true;
 }
 
 BatchMetadataBuilder *

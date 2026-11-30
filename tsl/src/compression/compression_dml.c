@@ -160,6 +160,7 @@ typedef struct EqualityPredicate
 {
 	AttrNumber attno; /* column attno in uncompressed chunk */
 	Datum constvalue; /* the constant value from WHERE col = <value> */
+	Oid consttype;	  /* type of the constant value */
 } EqualityPredicate;
 
 /*
@@ -1145,6 +1146,28 @@ decompress_batches_scan(Relation in_rel, Relation out_rel, Relation index_rel,
 
 	struct decompress_batches_stats stats = { 0 };
 
+	/* Use the upsert bloom only when the slot column types match the hasher */
+	bool use_upsert_bloom = false;
+	if (insert_slot != NULL && cdst->bloom_hasher != NULL)
+	{
+		TupleDesc insert_desc = insert_slot->tts_tupleDescriptor;
+		Oid value_type_oids[MAX_BLOOM_FILTER_COLUMNS];
+		int col_idx = 0;
+		int attnum = -1;
+		use_upsert_bloom = true;
+		while ((attnum = bms_next_member(cdst->bloom_insert_attnums, attnum)) >= 0)
+		{
+			if (attnum > insert_desc->natts)
+			{
+				use_upsert_bloom = false;
+				break;
+			}
+			value_type_oids[col_idx++] = TupleDescAttr(insert_desc, attnum - 1)->atttypid;
+		}
+		use_upsert_bloom =
+			use_upsert_bloom && bloom1_hasher_accepts_types(cdst->bloom_hasher, value_type_oids);
+	}
+
 	/*
 	 * initialize stats related fields of the compressor, so it can be
 	 * used even if the decompression is skipped by the bloom filter or
@@ -1287,7 +1310,7 @@ decompress_batches_scan(Relation in_rel, Relation out_rel, Relation index_rel,
 		row_decompressor_set_compressed_tuple(&decompressor, compressed_tuple);
 
 		/* Bloom pre-filtering for UPSERT conflict detection */
-		if (insert_slot != NULL && cdst->bloom_hasher != NULL)
+		if (use_upsert_bloom)
 		{
 			Datum bloom_datum =
 				decompressor.compressed_datums[AttrNumberGetAttrOffset(cdst->upsert_bloom_attnum)];
@@ -2097,6 +2120,51 @@ get_batch_keys_for_unique_constraints(Relation relation)
 	return constraints;
 }
 
+/* Convert an integer constant to the integer column type if the value fits */
+static bool
+bloom_convert_int_const(Const *c, Oid column_type, Datum *value)
+{
+	int64 v;
+
+	switch (c->consttype)
+	{
+		case INT2OID:
+			v = DatumGetInt16(c->constvalue);
+			break;
+		case INT4OID:
+			v = DatumGetInt32(c->constvalue);
+			break;
+		case INT8OID:
+			v = DatumGetInt64(c->constvalue);
+			break;
+		default:
+			return false;
+	}
+
+	switch (column_type)
+	{
+		case INT2OID:
+			if (v < PG_INT16_MIN || v > PG_INT16_MAX)
+			{
+				return false;
+			}
+			*value = Int16GetDatum((int16) v);
+			return true;
+		case INT4OID:
+			if (v < PG_INT32_MIN || v > PG_INT32_MAX)
+			{
+				return false;
+			}
+			*value = Int32GetDatum((int32) v);
+			return true;
+		case INT8OID:
+			*value = Int64GetDatum(v);
+			return true;
+		default:
+			return false;
+	}
+}
+
 /*
  * This method will evaluate the predicates, extract
  * left and right operands, check if any of the operands
@@ -2236,6 +2304,7 @@ process_predicates(Chunk *ch, CompressionSettings *settings, List *predicates,
 				{
 					EqualityPredicate *ep = palloc(sizeof(EqualityPredicate));
 					ep->attno = var->varattno;
+					ep->consttype = arg_value->consttype;
 #ifdef USE_FLOAT8_BYVAL
 					ep->constvalue = arg_value->constvalue;
 #else
@@ -2250,6 +2319,12 @@ process_predicates(Chunk *ch, CompressionSettings *settings, List *predicates,
 												   arg_value->constlen);
 					}
 #endif
+					Oid column_type = getBaseType(var->vartype);
+					if (ep->consttype != column_type &&
+						bloom_convert_int_const(arg_value, column_type, &ep->constvalue))
+					{
+						ep->consttype = column_type;
+					}
 
 					eq_preds = lappend(eq_preds, ep);
 				}
@@ -2533,6 +2608,7 @@ process_predicates(Chunk *ch, CompressionSettings *settings, List *predicates,
 			 * the order used during compression.
 			 */
 			Oid type_oids[MAX_BLOOM_FILTER_COLUMNS];
+			Oid value_type_oids[MAX_BLOOM_FILTER_COLUMNS];
 			NullableDatum values[MAX_BLOOM_FILTER_COLUMNS];
 			int col_idx = 0;
 			int attnum = -1;
@@ -2547,6 +2623,7 @@ process_predicates(Chunk *ch, CompressionSettings *settings, List *predicates,
 					{
 						values[col_idx].value = ep->constvalue;
 						values[col_idx].isnull = false;
+						value_type_oids[col_idx] = ep->consttype;
 						break;
 					}
 				}
@@ -2554,6 +2631,14 @@ process_predicates(Chunk *ch, CompressionSettings *settings, List *predicates,
 			}
 
 			Bloom1Hasher *hasher = bloom1_hasher_create(type_oids, num_columns);
+
+			/* Skip blooms whose predicate values are not of the column type */
+			if (!bloom1_hasher_accepts_types(hasher, value_type_oids))
+			{
+				pfree(hasher);
+				continue;
+			}
+
 			uint64 hash = hasher->hash_values(hasher, values);
 
 			/* Resolve bloom metadata column attno in compressed chunk */
